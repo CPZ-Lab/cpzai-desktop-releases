@@ -1,0 +1,210 @@
+name: Verify release
+
+# This repository ships a binary, not source. The only thing worth testing here
+# is that the artifact users actually download is present, signed, notarized,
+# and matches the claims made in the README.
+
+on:
+  release:
+    types: [published]
+  schedule:
+    # Weekly, so a revoked certificate or a broken download link surfaces
+    # before a user hits it.
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to verify (defaults to the latest release)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  ASSET_NAME: CPZAI.dmg
+  EXPECTED_TEAM_NAME: CPZ CAPITAL LTD
+  EXPECTED_MIN_MACOS: '13.0'
+
+jobs:
+  dmg:
+    name: Signature, notarization, and README claims
+    runs-on: macos-latest
+    steps:
+      - name: Resolve the release under test
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+
+          tag="${INPUT_TAG:-${EVENT_TAG:-}}"
+          if [ -n "$tag" ]; then
+            api="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${tag}"
+          else
+            api="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest"
+          fi
+
+          curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "$api" -o release.json
+
+          tag="$(jq -r '.tag_name' release.json)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Verifying release $tag"
+
+          if ! jq -e --arg n "$ASSET_NAME" '.assets[] | select(.name == $n)' release.json > /dev/null; then
+            echo "::error::Release $tag has no $ASSET_NAME asset. Assets present:"
+            jq -r '.assets[].name // "(none)"' release.json
+            exit 1
+          fi
+
+          size="$(jq -r --arg n "$ASSET_NAME" '.assets[] | select(.name == $n) | .size' release.json)"
+          echo "Asset size: $size bytes"
+          # A DMG this small is a truncated or placeholder upload, not a real build.
+          if [ "$size" -lt 10000000 ]; then
+            echo "::error::$ASSET_NAME is only $size bytes — almost certainly a broken upload."
+            exit 1
+          fi
+
+      - name: Download through the public URL the README advertises
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          # When no explicit tag was requested, exercise the exact /latest/download/
+          # redirect the README and the website link to. That path is what breaks
+          # in practice, so test it rather than a direct asset URL.
+          if [ -z "${INPUT_TAG:-${EVENT_TAG:-}}" ]; then
+            url="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/${ASSET_NAME}"
+          else
+            url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ASSET_NAME}"
+          fi
+
+          echo "Downloading $url"
+          curl -fL --retry 3 --retry-delay 5 -o "$ASSET_NAME" "$url"
+          shasum -a 256 "$ASSET_NAME" | tee checksum.txt
+
+      - name: Verify the disk image is signed and notarized
+        run: |
+          set -euo pipefail
+          # Gatekeeper's verdict on the DMG itself. A stapled, notarized image
+          # passes here even on a machine that has never seen it before.
+          spctl --assess --type open --context context:primary-signature --verbose=4 "$ASSET_NAME"
+          xcrun stapler validate "$ASSET_NAME"
+
+      - name: Mount the disk image
+        id: mount
+        run: |
+          set -euo pipefail
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/cpzai "$ASSET_NAME"
+          app="$(find /tmp/cpzai -maxdepth 1 -name '*.app' -print -quit)"
+          if [ -z "$app" ]; then
+            echo "::error::No .app bundle found inside $ASSET_NAME"
+            ls -la /tmp/cpzai
+            exit 1
+          fi
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "Found $app"
+
+      - name: Verify the app signature, notarization, and signing identity
+        env:
+          APP: ${{ steps.mount.outputs.app }}
+        run: |
+          set -euo pipefail
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          spctl --assess --type execute --verbose=4 "$APP"
+          xcrun stapler validate "$APP"
+
+          codesign -dv --verbose=4 "$APP" 2> codesign.txt || true
+          cat codesign.txt
+
+          # The README tells users this is signed by a specific company. If the
+          # signing identity ever changes, that promise is broken and we want to
+          # know from CI rather than from a support ticket.
+          if ! grep -q "$EXPECTED_TEAM_NAME" codesign.txt; then
+            echo "::error::Signing identity does not mention '$EXPECTED_TEAM_NAME'."
+            exit 1
+          fi
+
+      - name: Verify the README's universal-binary and macOS-version claims
+        env:
+          APP: ${{ steps.mount.outputs.app }}
+        run: |
+          set -euo pipefail
+
+          executable="$(defaults read "$APP/Contents/Info.plist" CFBundleExecutable)"
+          binary="$APP/Contents/MacOS/$executable"
+
+          archs="$(lipo -archs "$binary")"
+          echo "Architectures: $archs"
+          for arch in x86_64 arm64; do
+            case " $archs " in
+              *" $arch "*) ;;
+              *)
+                echo "::error::README claims a universal binary but $arch is missing (found: $archs)."
+                exit 1
+                ;;
+            esac
+          done
+
+          min_macos="$(defaults read "$APP/Contents/Info.plist" LSMinimumSystemVersion)"
+          echo "LSMinimumSystemVersion: $min_macos"
+          # README says "requires macOS 13 or later". A higher floor silently drops
+          # users who were told the app would run for them.
+          lowest="$(printf '%s\n%s\n' "$min_macos" "$EXPECTED_MIN_MACOS" | sort -V | head -1)"
+          if [ "$lowest" != "$min_macos" ]; then
+            echo "::error::App requires macOS $min_macos but the README promises $EXPECTED_MIN_MACOS."
+            exit 1
+          fi
+
+          version="$(defaults read "$APP/Contents/Info.plist" CFBundleShortVersionString)"
+          echo "Shipping version: $version"
+
+      - name: Unmount
+        if: always()
+        run: hdiutil detach /tmp/cpzai || true
+
+  links:
+    name: README links resolve
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check every link in the README
+        run: |
+          set -euo pipefail
+
+          # Extract markdown link targets, keep http(s) only, de-duplicate.
+          grep -oE '\]\((https?://[^)]+)\)' README.md \
+            | sed -E 's/^\]\((.*)\)$/\1/' \
+            | sort -u > links.txt
+
+          echo "Checking $(wc -l < links.txt) links:"
+          cat links.txt
+
+          failed=0
+          while read -r url; do
+            # HEAD first; some hosts (notably the App Store) reject it, so fall
+            # back to a ranged GET before calling a link dead.
+            code="$(curl -sSL -o /dev/null -w '%{http_code}' --retry 2 --max-time 30 -I "$url" || echo 000)"
+            if [ "$code" -ge 400 ] || [ "$code" = "000" ]; then
+              code="$(curl -sSL -o /dev/null -w '%{http_code}' --retry 2 --max-time 30 -r 0-0 "$url" || echo 000)"
+            fi
+
+            if [ "$code" -ge 400 ] || [ "$code" = "000" ]; then
+              echo "::error::$url returned $code"
+              failed=1
+            else
+              echo "ok   $code  $url"
+            fi
+          done < links.txt
+
+          exit "$failed"
